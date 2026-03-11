@@ -141,6 +141,94 @@ def attempt_fix(path: Path, save_path: Path) -> bool:
     return True
 
 
+def compare_meshes(results: dict, ref_path: Path) -> dict:
+    """Compare repaired mesh against original to check geometric preservation."""
+    ref_mesh = trimesh.load(str(ref_path), force="mesh")
+    ref_stats = {
+        "vertices": len(ref_mesh.vertices),
+        "faces": len(ref_mesh.faces),
+        "volume": float(ref_mesh.volume),
+        "surface_area": float(ref_mesh.area),
+        "bounding_box": [float(x) for x in ref_mesh.bounding_box.extents],
+    }
+
+    cur_stats = {
+        "vertices": results["vertex_count"],
+        "faces": results["face_count"],
+        "volume": float(results["checks"]["positive_volume"]["detail"].split(":")[1].split("mm")[0].strip()),
+        "surface_area": None,  # computed below
+        "bounding_box": None,
+    }
+
+    # Reload current mesh for area and bbox
+    cur_mesh = trimesh.load(results["file"], force="mesh")
+    cur_stats["surface_area"] = float(cur_mesh.area)
+    cur_stats["bounding_box"] = [float(x) for x in cur_mesh.bounding_box.extents]
+
+    comparison = {
+        "reference_file": str(ref_path),
+        "vertex_delta": cur_stats["vertices"] - ref_stats["vertices"],
+        "face_delta": cur_stats["faces"] - ref_stats["faces"],
+    }
+
+    # Volume preservation
+    if ref_stats["volume"] > 0:
+        vol_pct = (cur_stats["volume"] - ref_stats["volume"]) / ref_stats["volume"] * 100
+        comparison["volume_change_pct"] = round(vol_pct, 2)
+        comparison["volume_preserved"] = abs(vol_pct) < 1.0
+    else:
+        comparison["volume_change_pct"] = None
+        comparison["volume_preserved"] = None
+
+    # Surface area preservation
+    if ref_stats["surface_area"] > 0:
+        area_pct = (cur_stats["surface_area"] - ref_stats["surface_area"]) / ref_stats["surface_area"] * 100
+        comparison["surface_area_change_pct"] = round(area_pct, 2)
+        comparison["surface_area_preserved"] = abs(area_pct) < 1.0
+    else:
+        comparison["surface_area_change_pct"] = None
+        comparison["surface_area_preserved"] = None
+
+    # Bounding box match
+    bb_ref = np.array(ref_stats["bounding_box"])
+    bb_cur = np.array(cur_stats["bounding_box"])
+    bb_diff = np.abs(bb_cur - bb_ref)
+    comparison["bbox_max_diff_mm"] = round(float(np.max(bb_diff)), 2)
+    comparison["bbox_preserved"] = float(np.max(bb_diff)) < 0.5
+
+    # Overall quality assessment
+    if comparison.get("volume_preserved") and comparison.get("surface_area_preserved"):
+        comparison["quality"] = "excellent — geometry fully preserved (topology repair)"
+    elif comparison.get("bbox_preserved"):
+        comparison["quality"] = "acceptable — dimensions correct but geometry changed"
+    else:
+        comparison["quality"] = "degraded — significant geometric distortion"
+
+    return comparison
+
+
+def print_comparison(comparison: dict) -> None:
+    print(f"\n{'='*60}")
+    print(f"  Comparison vs Original: {Path(comparison['reference_file']).name}")
+    print(f"{'='*60}")
+    print(f"  Vertex delta: {comparison['vertex_delta']:+,}")
+    print(f"  Face delta:   {comparison['face_delta']:+,}")
+
+    if comparison.get("volume_change_pct") is not None:
+        icon = "✓" if comparison["volume_preserved"] else "✗"
+        print(f"  {icon} Volume change:       {comparison['volume_change_pct']:+.2f}%")
+
+    if comparison.get("surface_area_change_pct") is not None:
+        icon = "✓" if comparison["surface_area_preserved"] else "✗"
+        print(f"  {icon} Surface area change: {comparison['surface_area_change_pct']:+.2f}%")
+
+    icon = "✓" if comparison["bbox_preserved"] else "✗"
+    print(f"  {icon} BBox max diff:      {comparison['bbox_max_diff_mm']:.2f} mm")
+
+    print(f"\n  Quality: {comparison['quality']}")
+    print(f"{'='*60}\n")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Validate 3D mesh for manifold / watertight requirements."
@@ -148,6 +236,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("mesh_file", help="Path to .stl or .3mf file")
     parser.add_argument("--fix", action="store_true", help="Attempt auto-repair")
     parser.add_argument("--save", help="Path to save repaired mesh (requires --fix)")
+    parser.add_argument("--compare", help="Compare against original mesh (check geometric preservation)")
     parser.add_argument("--json", action="store_true", dest="json_output",
                         help="Output results as JSON (for scripting)")
     return parser.parse_args()
@@ -168,6 +257,14 @@ def main() -> None:
     else:
         print_report(results)
 
+    # Comparison mode
+    if args.compare:
+        comparison = compare_meshes(results, Path(args.compare))
+        if args.json_output:
+            results["comparison"] = comparison
+        else:
+            print_comparison(comparison)
+
     if args.fix:
         save_path = Path(args.save) if args.save else path.with_stem(path.stem + "_fixed")
         attempt_fix(path, save_path)
@@ -178,6 +275,8 @@ def main() -> None:
             print_report(fixed_results)
         sys.exit(0 if fixed_results["passed"] else 1)
     else:
+        if args.json_output and args.compare:
+            print(json.dumps(results, indent=2))
         sys.exit(0 if results["passed"] else 1)
 
 
